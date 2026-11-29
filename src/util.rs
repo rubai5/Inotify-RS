@@ -6,13 +6,29 @@ use libc::{c_void, size_t};
 const INOTIFY_EVENT_SIZE: usize = mem::size_of::<ffi::inotify_event>() + 257;
 
 pub fn read_into_buffer(fd: RawFd, buffer: &mut [u8]) -> isize {
-    unsafe {
-        ffi::read(
-            fd,
-            buffer.as_mut_ptr() as *mut c_void,
-            buffer.len() as size_t,
-        )
+    // A signal can interrupt `read` before any byte is transferred. The call has
+    // not failed in that case, and reporting it as an error makes every caller
+    // treat an EINTR as a dead watch. Retry, exactly like `std::io::Read` does.
+    loop {
+        let n = unsafe {
+            ffi::read(
+                fd,
+                buffer.as_mut_ptr() as *mut c_void,
+                buffer.len() as size_t,
+            )
+        };
+        if n >= 0 {
+            return n;
+        }
+        if !should_retry(n, io::Error::last_os_error()) {
+            return n;
+        }
     }
+}
+
+/// True when a failed `read` was interrupted by a signal and is worth repeating.
+fn should_retry(result: isize, err: io::Error) -> bool {
+    result < 0 && err.kind() == io::ErrorKind::Interrupted
 }
 
 /// Get the inotify event buffer size
@@ -67,5 +83,32 @@ pub fn libc_convert<T: Into<i64> + Copy>(t: T) -> io::Result<T> {
         Err(io::Error::last_os_error())
     } else {
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_read_is_retried() {
+        let err = io::Error::from(io::ErrorKind::Interrupted);
+        assert!(should_retry(-1, err));
+    }
+
+    #[test]
+    fn other_errors_are_not_retried() {
+        assert!(!should_retry(
+            -1,
+            io::Error::from(io::ErrorKind::WouldBlock)
+        ));
+        assert!(!should_retry(
+            -1,
+            io::Error::from(io::ErrorKind::PermissionDenied)
+        ));
+        assert!(!should_retry(
+            12,
+            io::Error::from(io::ErrorKind::Interrupted)
+        ));
     }
 }
